@@ -68,14 +68,11 @@ class Config:
     # itself -- this default (560) was instead checked directly against the
     # actual UKKaraoke_Background.png (rendered + visually inspected) so the
     # panel clears the title and the legend clears the mic graphic with a
-    # comfortable margin on both. One remaining, pre-existing trade-off
-    # (present in v4 too, not new here): the countdown badge briefly
-    # overlaps the tail of the title text during a long lead-in/instrumental
-    # gap, since there isn't enough vertical room on this background to fit
-    # badge + bar + panel + legend without the badge or the panel touching
-    # something -- clearing the panel/legend (the two things you flagged)
-    # was prioritized. Shrink COUNTDOWN_BADGE_SIZE or reposition the badge
-    # to a corner if this bothers you.
+    # comfortable margin on both. (An earlier version of the layout also had
+    # a floating countdown badge above the panel here, which could overlap
+    # the title text during a long gap -- that badge was retired in favor of
+    # the in-panel gap-indicator line, see Config.SHOW_GAP_INDICATOR_LINE,
+    # so this particular trade-off no longer applies.)
     VISIBLE_LINES = 4
     PANEL_W, PANEL_H = 1450, 460
     PANEL_CENTER_Y = 560
@@ -150,7 +147,15 @@ class Config:
                                             # after this line finishes
     }
 
-    PANEL_BG_COLOR = (8, 6, 10, 165)
+    # 85% opaque / 15% transparent -- confirmed against a real preview
+    # rendered with the actual UKKaraoke background image at the real
+    # panel size/position (the user picked this exact level: "the 85%
+    # opaque gets a fair amount of artwork show through... I am fine to
+    # go back to 85%"). This alpha value alone was never actually the
+    # problem -- see build_frame()'s panel-background drawing for the
+    # real bug (a direct ImageDraw fill doesn't blend against existing
+    # pixels; it was rendering fully opaque regardless of this number).
+    PANEL_BG_COLOR = (8, 6, 10, 217)
     PANEL_OUTLINE_COLOR = (200, 160, 90, 120)
 
     SHOW_PROGRESS_BAR = True
@@ -159,17 +164,99 @@ class Config:
     PROGRESS_BAR_BG_COLOR = (255, 255, 255, 40)
     PROGRESS_BAR_FILL_COLOR = (255, 205, 90, 230)
 
-    COUNTDOWN_GAP_THRESHOLD = 3.0
-    COUNTDOWN_LEAD_SECONDS = 3
-    COUNTDOWN_COLOR = (255, 205, 90, 255)
-    COUNTDOWN_FONT_SIZE = 110
-    COUNTDOWN_MARGIN_ABOVE_PANEL = 24
-    COUNTDOWN_BADGE_SIZE = 130
-    COUNTDOWN_BADGE_BG_COLOR = (8, 6, 10, 190)
-    COUNTDOWN_BADGE_OUTLINE_COLOR = (200, 160, 90, 160)
+    # Gap indicator: during a long instrumental/no-lyrics gap (between two
+    # real lines, OR before the very first line if there's enough lead-in),
+    # a synthetic "line" -- cycling music-note symbols, then a numeric
+    # countdown -- is spliced into the rendered line list right where the
+    # gap is. It's an ordinary line dict (see _build_gap_indicator_line()),
+    # so it scrolls in/out and gets its words colored by render_video()'s
+    # EXISTING per-word active/upcoming/sung machinery exactly like any
+    # real lyric line -- no separate overlay/badge system with its own
+    # timing to keep in sync.
+    #
+    # This replaces two earlier, separately-timed pieces (a thin above-
+    # panel bar, later an in-panel translucent band, plus a floating
+    # circular countdown badge) that were confirmed, on a real test, to
+    # visibly desync from each other and from the panel's own scroll --
+    # their gap boundaries came from `vocal_blocks`, which on the forced-
+    # alignment path is a SNAPSHOT of the lines taken before later steps
+    # (split_long_lines(), cap_anomalous_word_durations()) could still
+    # nudge those same lines' timing, so the badge/band could disappear
+    # a fraction of a second out of step with when the panel actually
+    # started scrolling. Building this as a real entry in the same
+    # `lines` list removes that second data source entirely -- there's
+    # only ever one timeline.
+    SHOW_GAP_INDICATOR_LINE = True
+
+    # Only bother inserting the indicator for a gap at least this long.
+    # Needs to comfortably fit: SCROLL_TRANSITION_SECONDS of real empty
+    # space on EACH side (so the normal scroll transition still has room
+    # to run smoothly into and out of the indicator, rather than the
+    # indicator abutting its neighbor with a zero-length transition
+    # window and popping instead of scrolling) plus the full countdown --
+    # 2*0.6 + 4 = 5.2s at the current defaults below -- with a little
+    # headroom left over for at least one music-note symbol before the
+    # countdown starts.
+    GAP_INDICATOR_MIN_GAP = 6.0
+
+    # Length of the numeric countdown ("4 3 2 1") right before the next
+    # line begins; each digit is shown/highlighted for 1 second.
+    GAP_INDICATOR_COUNTDOWN_SECONDS = 4
+
+    # CANDIDATE music-note symbols for whatever's left of the gap before
+    # the countdown starts (the "music is still playing" portion) --
+    # cycled through in this order. Confirmed on a real run that not
+    # every character here is guaranteed to have a glyph in whichever
+    # font FONT_CANDIDATES_BOLD actually resolves to on the user's
+    # machine (a missing glyph renders as a "tofu" box) -- so this is
+    # filtered at render time by _resolve_gap_indicator_symbols() down to
+    # whichever of these the ACTUAL loaded font can really render, in
+    # this priority order, falling back to "." if none of them can.
+    # Never used directly for drawing -- see insert_gap_indicator_lines().
+    GAP_INDICATOR_SYMBOLS = "♫♬♪𝄞♩"
+    GAP_INDICATOR_SYMBOL_INTERVAL = 1.5  # seconds each symbol stays lit
+    GAP_INDICATOR_FALLBACK_SYMBOL = "."  # used if NONE of the above render
+
+    # The gap-indicator line's highlight is a CONTINUOUSLY moving color
+    # boundary, not a discrete per-word/per-character flip and not a
+    # translucent overlay -- both were tried and rejected by the user
+    # (per-word/per-character flips read as choppy steps, not a smooth
+    # "scrolling" highlight; a semi-transparent bar drawn on top ended up
+    # rendering fully opaque in practice and hid the text underneath it).
+    # The text is rendered fully opaque, TWICE -- once entirely in
+    # GAP_LINE_UPCOMING_COLOR, once in either GAP_LINE_ACTIVE_COLOR (the
+    # music-note symbols) or GAP_LINE_COUNTDOWN_ACTIVE_COLOR (the "4 3 2
+    # 1" digits specifically -- drawn word-by-word so the countdown gets
+    # its own distinct highlight color from the symbols, per the user's
+    # request) -- and a hard-edged mask, whose split x-position slides
+    # continuously with time (see draw_gap_indicator_line()), picks which
+    # of the two opaque layers shows through on each side of that
+    # position. Because the split can land in the middle of a single
+    # glyph's pixels, this reads as one continuous sweep (confirmed
+    # against a standalone demo clip the user approved) rather than any
+    # kind of stepped or dimmed effect -- and since both layers are fully
+    # opaque, nothing can ever look "washed out" or obscure the text the
+    # way the overlay bar did.
+    GAP_LINE_UPCOMING_COLOR = (170, 170, 180, 255)
+    GAP_LINE_ACTIVE_COLOR = (90, 175, 255, 255)
+    GAP_LINE_COUNTDOWN_ACTIVE_COLOR = (255, 214, 40, 255)  # bright yellow
 
     WHISPER_MODEL_SIZE = "medium"
     WHISPER_LANGUAGE = None
+    # Pinned to 0.0 (single-pass, deterministic decoding) for the real
+    # transcription pass too, not just detect_vocal_window()'s coarse
+    # pass -- confirmed directly (diagnose_whisper_segments.py output
+    # diffed against an earlier run on the byte-identical audio file)
+    # that leaving Whisper's default temperature-fallback enabled here
+    # produces different wording on some lines run-to-run, which made a
+    # real bug report ("this run messed up some lines that were fine
+    # before") indistinguishable from ordinary Whisper non-determinism.
+    # Known, accepted tradeoff (explicitly confirmed, not assumed): this
+    # gives up whatever accuracy benefit the temperature-fallback retries
+    # occasionally provide on a low-confidence passage, in exchange for
+    # every run on the same audio producing the same transcript -- set
+    # back to None to restore the old default-fallback behavior.
+    WHISPER_TEMPERATURE = 0.0
     TRANSLITERATE_NON_LATIN = True
 
     FORCED_ALIGN_LANGUAGE = "hin"
@@ -194,6 +281,23 @@ class Config:
     MIN_AVG_LOGPROB = -3.0
     MAX_NO_SPEECH_PROB_FOR_DROP = 0.85
     MERGE_SEGMENT_GAP = 0.8
+
+    # detect_vocal_window()'s coarse pass sometimes turns up an isolated
+    # block, at either end of the song, that's separated from the rest of
+    # the song's real vocal activity by an unusually large gap -- e.g. a
+    # confidently-but-wrongly transcribed instrumental passage (a sax
+    # solo, in the real case this was tuned on) that the existing
+    # hallucination/filler-text filters don't catch on their own (see
+    # detect_vocal_window()'s docstring for the full story). A leading or
+    # trailing block reached only via a gap bigger than this many seconds
+    # is treated as untrusted and excluded from the window, falling back
+    # to the next block in from that end instead. Calibrated on a real
+    # song ("Careless Whisper"): every genuine internal gap between real
+    # blocks measured <=15.16s, while the confirmed false-positive
+    # trailing block (the sax outro, picked up ~24s after real singing
+    # ended at 253.38s) was separated by a 23.72s gap -- 20.0s sits with
+    # comfortable margin inside that ~8.5s window between the two.
+    VOCAL_WINDOW_MAX_EDGE_GAP = 20.0
 
     # A bare 4-digit numeral in this range is spelled out as a year
     # ("1969" -> "nineteen sixty-nine") rather than a plain cardinal count
@@ -1400,6 +1504,43 @@ def segments_as_blocks(whisper_result):
     return [(c["start"], c["end"]) for c in cleaned]
 
 
+def _trim_isolated_edge_blocks(blocks):
+    """Drops a leading and/or trailing block from `blocks` (a list of
+    (start, end) tuples, in time order) if it's separated from its
+    neighbor by a gap bigger than Config.VOCAL_WINDOW_MAX_EDGE_GAP --
+    repeats inward from each end until a within-threshold block is
+    reached (or only one block remains). Only ever trims from the two
+    EDGES, never the interior -- a large gap in the middle of a song is
+    a normal instrumental break (verse/bridge silence), not a detection
+    artifact, and is left alone; only an edge block that the rest of the
+    song's activity doesn't lead into is treated as suspect.
+
+    Exists because detect_vocal_window()'s coarse pass confirmed, on a
+    real song, that it can turn up an isolated block at the tail of the
+    song separated from all real singing by an unusually large gap --
+    see Config.VOCAL_WINDOW_MAX_EDGE_GAP's docstring for the real
+    numbers this was calibrated on ("Careless Whisper": every genuine
+    internal gap measured <=15.16s; the confirmed false-positive
+    trailing block -- the sax outro solo, picked up by the coarse pass
+    as vocal-like -- was separated by 23.72s). Applied symmetrically to
+    the leading edge too, as a precaution, even though no real case of a
+    leading false-positive has been observed yet.
+
+    Returns (trimmed_blocks, leading_count, trailing_count) -- the
+    counts are purely for the caller's own logging.
+    """
+    trimmed = list(blocks)
+    trailing_count = 0
+    while len(trimmed) > 1 and (trimmed[-1][0] - trimmed[-2][1]) > Config.VOCAL_WINDOW_MAX_EDGE_GAP:
+        trimmed.pop()
+        trailing_count += 1
+    leading_count = 0
+    while len(trimmed) > 1 and (trimmed[1][0] - trimmed[0][1]) > Config.VOCAL_WINDOW_MAX_EDGE_GAP:
+        trimmed.pop(0)
+        leading_count += 1
+    return trimmed, leading_count, trailing_count
+
+
 def detect_vocal_window(raw_audio_path, pad_before=2.0, pad_after=2.0):
     """Runs a fast, cheap Whisper pass on the RAW (pre-vocal-separation)
     audio purely to find a rough "where is there likely vocal activity"
@@ -1428,14 +1569,26 @@ def detect_vocal_window(raw_audio_path, pad_before=2.0, pad_after=2.0):
     much longer runtime) of the pipeline's normal 'medium' model isn't
     needed here.
 
-    Returns (onset, offset) in seconds -- the first and last detected
-    activity block's timestamps, padded outward by pad_before/pad_after
-    (clamped to [0, audio duration]) so the forced-aligner still gets a
-    little headroom rather than a razor-exact cut. Returns None if no
-    vocal activity was detected at all, or if anything about this
-    detection step fails -- callers should treat None as "skip windowing
-    entirely, run forced-alignment against the full audio as before,"
-    never as license to guess a window.
+    Before computing the window, also runs _trim_isolated_edge_blocks()
+    on the detected blocks: an edge block reached only via a gap bigger
+    than Config.VOCAL_WINDOW_MAX_EDGE_GAP from the rest of the song's
+    activity is excluded, since real singing doesn't lead into it --
+    confirmed necessary on a real song where the coarse pass picked up
+    a saxophone outro solo, ~24s after real singing ended, as its own
+    isolated trailing block, stretching the window's offset out to
+    within ~17s of the full track and (downstream, in
+    forced_align_lyrics()) absorbing that entire extra stretch into the
+    last lyric line's timing. See that function's own docstring for the
+    full calibration details.
+
+    Returns (onset, offset) in seconds -- the first and last SURVIVING
+    (post-trim) activity block's timestamps, padded outward by
+    pad_before/pad_after (clamped to [0, audio duration]) so the
+    forced-aligner still gets a little headroom rather than a razor-exact
+    cut. Returns None if no vocal activity was detected at all, or if
+    anything about this detection step fails -- callers should treat
+    None as "skip windowing entirely, run forced-alignment against the
+    full audio as before," never as license to guess a window.
     """
     try:
         # temperature=0.0 forces single-pass, deterministic decoding for
@@ -1472,6 +1625,19 @@ def detect_vocal_window(raw_audio_path, pad_before=2.0, pad_after=2.0):
         blocks = segments_as_blocks(filtered_result)
         if not blocks:
             return None
+
+        blocks, trimmed_leading, trimmed_trailing = _trim_isolated_edge_blocks(blocks)
+        if trimmed_leading or trimmed_trailing:
+            which = []
+            if trimmed_leading:
+                which.append(f"{trimmed_leading} leading")
+            if trimmed_trailing:
+                which.append(f"{trimmed_trailing} trailing")
+            print(f"  Excluded {' and '.join(which)} isolated block(s) from the vocal-activity "
+                  f"window (each reached only via a gap > {Config.VOCAL_WINDOW_MAX_EDGE_GAP:.0f}s "
+                  f"from the rest of the song's detected activity -- likely a confidently-"
+                  f"mistranscribed instrumental passage, e.g. a sax solo, rather than real singing).")
+
         duration = get_audio_duration(raw_audio_path)
         onset = max(0.0, blocks[0][0] - pad_before)
         offset = min(duration, blocks[-1][1] + pad_after)
@@ -1522,6 +1688,129 @@ def build_lines_from_whisper_text(whisper_result):
                     "text": line_text, "is_adlib": is_adlib_line(line_text),
                 })
     return lines
+
+
+#: How many consecutive lines must share the exact same (normalized) text
+#: before they're treated as a Whisper hallucination run rather than a
+#: coincidence or a real repeated lyric. Deliberately conservative: a real
+#: repeated chorus line in an actual song is either broken up by at least
+#: one different line, or lands close enough together to already have been
+#: merged into a single block by Config.MERGE_SEGMENT_GAP -- so a bare run
+#: of this many IDENTICAL consecutive lines, each its own separate block,
+#: is a strong signal, not a normal songwriting pattern. Confirmed on a
+#: real no-lyrics-file run ("Careless Whisper"): 4 consecutive lines all
+#: transcribed as the identical 3 words, landing exactly in the song's
+#: ~20s instrumental (saxophone) outro -- a stretch the existing
+#: cap_anomalous_word_durations()/flag_slow_lines() warnings had already
+#: independently flagged as suspicious on the same run.
+MIN_HALLUCINATION_REPEAT_RUN = 3
+
+#: A single very-short trailing line (this many words or fewer) landing
+#: immediately after a dropped repeat-run is treated as the tail of the
+#: same hallucination burst (e.g. a lone "Ah") rather than a coincidence,
+#: provided it starts close enough to the run's end (see
+#: _drop_hallucinated_repeats()'s MERGE_SEGMENT_GAP-based gap check).
+_HALLUCINATION_TAIL_MAX_WORDS = 2
+
+
+def _normalize_line_text(text):
+    """Lowercases and strips punctuation/whitespace so two transcriptions
+    of "the same" phrase (differing only in case or a stray comma) still
+    compare as equal -- used only by the repeat-hallucination detector
+    below, never for anything that touches on-screen text."""
+    return re.sub(r"[^\w\s]", "", text).strip().lower()
+
+
+def _drop_hallucinated_repeats(lines):
+    """Two-pass hallucination-repeat removal. Only ever called on Whisper-
+    transcribed text (the no-lyrics-file path) -- when a lyrics file is
+    used, on-screen text comes from the user's own lyrics, not Whisper, so
+    this kind of fabricated-text hallucination can't occur there; nothing
+    calls this function on that path.
+
+    Pass 1 (detection): finds every run of MIN_HALLUCINATION_REPEAT_RUN+
+    CONSECUTIVE lines whose normalized text is identical -- see that
+    constant's docstring for why this specific pattern is treated as a
+    Whisper hallucination fingerprint. Each such run's text becomes a
+    "confirmed hallucination phrase" for this song.
+
+    Pass 2 (removal): drops every line anywhere in the song whose
+    normalized text matches a confirmed phrase -- not just the original
+    tight run. Confirmed necessary on a real run: the same fabricated
+    phrase also showed up twice more in isolation (each with big gaps on
+    both sides, so neither formed its own run of 3+) and both survived
+    the single-pass version of this function untouched, leaving stray
+    fake captions -- and the countdown/gap-progress bar re-triggering
+    around them -- in a stretch that was actually just instrumental. Once
+    a phrase is proven fabricated once in a song, there's no reason to
+    trust a lone repeat of the exact same phrase elsewhere in the same
+    song; a real lyric essentially never recurs as a byte-identical
+    fragment in complete isolation like that.
+
+    A single very short (<= _HALLUCINATION_TAIL_MAX_WORDS-word) line
+    landing immediately after any dropped stretch is swallowed too, on
+    the assumption it's the tail of the same burst (e.g. a lone short
+    word right after a run of fabricated lines) -- confirmed as exactly
+    this shape on a real run. Every drop is printed as its own WARNING
+    with the exact timestamps and text involved, so this is never a
+    silent change; if it ever fires on what was actually a real repeated
+    lyric, that's visible immediately from the console output (and this
+    function can be disabled per-run by commenting out its call site)."""
+    if not lines:
+        return lines
+    n = len(lines)
+
+    # Pass 1: detect confirmed hallucination phrases via tight repeat runs.
+    confirmed_phrases = set()
+    originating_starts = set()
+    i = 0
+    while i < n:
+        norm_i = _normalize_line_text(lines[i]["text"])
+        j = i
+        while j + 1 < n and norm_i and _normalize_line_text(lines[j + 1]["text"]) == norm_i:
+            j += 1
+        if norm_i and (j - i + 1) >= MIN_HALLUCINATION_REPEAT_RUN:
+            confirmed_phrases.add(norm_i)
+            originating_starts.add(i)
+        i = j + 1
+
+    if not confirmed_phrases:
+        return lines
+
+    # Pass 2: drop every stretch (anywhere in the song) whose normalized
+    # text matches a confirmed phrase, plus a close short trailing line.
+    kept = []
+    i = 0
+    while i < n:
+        norm_i = _normalize_line_text(lines[i]["text"])
+        if norm_i in confirmed_phrases:
+            is_original = i in originating_starts
+            j = i
+            while j + 1 < n and _normalize_line_text(lines[j + 1]["text"]) == norm_i:
+                j += 1
+            drop_end = j
+            if drop_end + 1 < n:
+                tail = lines[drop_end + 1]
+                gap = tail["start"] - lines[drop_end]["end"]
+                if len(tail["words"]) <= _HALLUCINATION_TAIL_MAX_WORDS and gap < Config.MERGE_SEGMENT_GAP * 3:
+                    drop_end += 1
+            dropped = lines[i:drop_end + 1]
+            reason = (
+                f"{j - i + 1} consecutive line(s) transcribed as the identical text {lines[i]['text']!r}, "
+                f"a classic ASR hallucination pattern on long instrumental passages"
+                if is_original else
+                f"text {lines[i]['text']!r} was already confirmed as a hallucination pattern elsewhere "
+                f"in this song, so this separate, isolated occurrence is being treated the same way"
+            )
+            print(f"  WARNING: dropped {len(dropped)} line(s) [{dropped[0]['start']:7.2f} - "
+                  f"{dropped[-1]['end']:7.2f}] as likely Whisper hallucination -- {reason}. Spot-check "
+                  f"this stretch of the rendered video -- if this was actually a real repeated lyric, "
+                  f"it will be missing and needs to be added back by hand for this song.")
+            i = drop_end + 1
+            continue
+        kept.append(lines[i])
+        i += 1
+    return kept
 
 
 def split_long_lines(lines, max_width_fraction=None):
@@ -1674,13 +1963,180 @@ def build_ticker_text(song_title, film_name, artist_name):
     return Config.TICKER_TEXT
 
 
+def _font_supports_char(font, ch):
+    """True if `font` (a PIL ImageFont.FreeTypeFont) has a real glyph for
+    `ch` -- not just the font's own "missing glyph" placeholder (a tofu
+    box), which PIL/FreeType silently draws for any codepoint the font
+    doesn't map, with no error. There's no direct "does this font have a
+    glyph for X" call in PIL, so this renders `ch` and compares it
+    against the render of a Private Use Area codepoint (U+E100) that's
+    virtually guaranteed to be unmapped in any real-world font -- which
+    reliably forces that SAME font's own placeholder glyph. An identical
+    (or blank) bitmap means `ch` is ALSO just falling back to the
+    placeholder, i.e. not actually supported. Used only to filter
+    Config.GAP_INDICATOR_SYMBOLS down to characters that will actually
+    render correctly -- confirmed necessary after a real run showed box
+    characters for symbols the resolved font didn't cover.
+    """
+    from PIL import Image, ImageDraw
+    def render_mask(c):
+        img = Image.new("L", (120, 120), 0)
+        d = ImageDraw.Draw(img)
+        d.text((10, 10), c, font=font, fill=255)
+        return img.tobytes()
+    try:
+        placeholder = render_mask("")
+        candidate = render_mask(ch)
+        if candidate == placeholder:
+            return False
+        if not any(candidate):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _resolve_gap_indicator_symbols(font):
+    """Filters Config.GAP_INDICATOR_SYMBOLS down to whichever characters
+    the ACTUALLY-loaded bold font can really render (see
+    _font_supports_char()), preserving priority order. Falls back to
+    Config.GAP_INDICATOR_FALLBACK_SYMBOL ("." by default) if none of the
+    candidates render. Prints which symbols will be used (or that it
+    fell back), once, so this automatic decision stays visible in the
+    console like the pipeline's other auto-fallback behavior."""
+    supported = [c for c in Config.GAP_INDICATOR_SYMBOLS if _font_supports_char(font, c)]
+    if supported:
+        print(f"  Gap-indicator symbols: using {' '.join(supported)!r} "
+              f"(font supports {len(supported)}/{len(Config.GAP_INDICATOR_SYMBOLS)} candidates).")
+        return "".join(supported)
+    print(f"  Gap-indicator symbols: none of {Config.GAP_INDICATOR_SYMBOLS!r} render in this font; "
+          f"falling back to {Config.GAP_INDICATOR_FALLBACK_SYMBOL!r}.")
+    return Config.GAP_INDICATOR_FALLBACK_SYMBOL
+
+
+def _build_gap_indicator_line(gap_start, gap_end, symbols=None):
+    """Builds one synthetic "line" -- cycling music-note symbols followed
+    by a numeric countdown -- to fill a long gap between two real lyric
+    lines (or before the very first line). Returned as an ordinary line
+    dict (start/end/words/text/is_adlib=False), just marked with
+    is_gap_indicator=True, so render_video() scrolls it through the same
+    code path as any real line, but draws it with the dedicated
+    draw_gap_indicator_line() (a continuously scrolling color-mask
+    highlight, not per-word color flips and not an overlay bar) -- see
+    that function's docstring for why.
+
+    `symbols` should be the ALREADY-FONT-FILTERED string from
+    _resolve_gap_indicator_symbols() -- defaults to the raw, unfiltered
+    Config.GAP_INDICATOR_SYMBOLS only for standalone/test use; real
+    callers (insert_gap_indicator_lines()) always pass the resolved set.
+
+    Leaves Config.SCROLL_TRANSITION_SECONDS of genuinely empty time at
+    BOTH ends (content starts that long after gap_start, ends that long
+    before gap_end) so the normal scroll-transition animation has the
+    same room to run smoothly into and out of this line that it has
+    between any two real lines. Without that buffer, this line would sit
+    flush against its neighbor with a zero-length transition window and
+    pop instead of scroll -- scroll_center_index()'s transition math
+    only produces a nonzero window when there's real dead time between
+    lines to run it in.
+
+    Returns None if, after reserving those buffers and the countdown,
+    there's no usable time left (shouldn't happen given
+    Config.GAP_INDICATOR_MIN_GAP's margin, but this is a synthetic/
+    decorative line, not real transcript content, so it's safe to just
+    skip rather than force degenerate near-zero-length words).
+    """
+    content_start = gap_start + Config.SCROLL_TRANSITION_SECONDS
+    content_end = gap_end - Config.SCROLL_TRANSITION_SECONDS
+    if content_end <= content_start:
+        return None
+
+    countdown_secs = int(Config.GAP_INDICATOR_COUNTDOWN_SECONDS)
+    countdown_start = max(content_start, content_end - countdown_secs)
+
+    words = []
+    chars = symbols if symbols else Config.GAP_INDICATOR_SYMBOLS
+    t = content_start
+    i = 0
+    while t < countdown_start - 1e-6:
+        seg_end = min(t + Config.GAP_INDICATOR_SYMBOL_INTERVAL, countdown_start)
+        words.append({"text": chars[i % len(chars)], "start": round(t, 3), "end": round(seg_end, 3),
+                       "is_countdown": False})
+        t = seg_end
+        i += 1
+
+    for k in range(countdown_secs, 0, -1):
+        w_start = max(countdown_start, content_end - k)
+        w_end = min(content_end - k + 1, content_end)
+        if w_end <= w_start:
+            continue
+        # is_countdown=True -- draw_gap_indicator_line() highlights these
+        # words in Config.GAP_LINE_COUNTDOWN_ACTIVE_COLOR (bright yellow)
+        # instead of GAP_LINE_ACTIVE_COLOR (blue), so the countdown reads
+        # as visually distinct from the music-note lead-in.
+        words.append({"text": str(k), "start": round(w_start, 3), "end": round(w_end, 3),
+                       "is_countdown": True})
+
+    if not words:
+        return None
+
+    return {
+        "start": words[0]["start"], "end": words[-1]["end"], "words": words,
+        "text": " ".join(w["text"] for w in words), "is_adlib": False,
+        "is_gap_indicator": True,
+    }
+
+
+def insert_gap_indicator_lines(lines):
+    """Returns a NEW list with synthetic gap-indicator lines (see
+    _build_gap_indicator_line()) spliced in wherever a real gap is long
+    enough (Config.GAP_INDICATOR_MIN_GAP) -- between two consecutive real
+    lines, and before the very first line if there's enough lead-in time.
+
+    Call this ONLY right before render_video(), on the final, fully-
+    processed `lines` list -- after split_long_lines(),
+    cap_anomalous_word_durations(), voice classification, and any voice-
+    override file have already run, and after line_timing_preview.txt has
+    already been written from the real (unmodified) list. These synthetic
+    entries are purely a rendering decoration and must never reach the
+    preview file, voice classification, or anything else that treats
+    `lines` as the real transcript/alignment.
+    """
+    if not Config.SHOW_GAP_INDICATOR_LINE or not lines:
+        return lines
+
+    # Resolve which candidate symbols this run's font can actually render
+    # ONCE per call, using the same font/size render_video() will draw
+    # gap-indicator lines with (Config.FONT_CANDIDATES_BOLD /
+    # Config.LYRIC_FONT_SIZE) -- so the text baked into each synthetic
+    # line's "words" here matches what actually shows up on screen, and
+    # box-character placeholders never get generated in the first place.
+    gap_font = load_font(Config.FONT_CANDIDATES_BOLD, Config.LYRIC_FONT_SIZE)
+    resolved_symbols = _resolve_gap_indicator_symbols(gap_font)
+
+    result = []
+    if lines[0]["start"] >= Config.GAP_INDICATOR_MIN_GAP:
+        indicator = _build_gap_indicator_line(0.0, lines[0]["start"], symbols=resolved_symbols)
+        if indicator:
+            result.append(indicator)
+
+    for i, line in enumerate(lines):
+        result.append(line)
+        if i + 1 < len(lines):
+            gap = lines[i + 1]["start"] - line["end"]
+            if gap >= Config.GAP_INDICATOR_MIN_GAP:
+                indicator = _build_gap_indicator_line(line["end"], lines[i + 1]["start"], symbols=resolved_symbols)
+                if indicator:
+                    result.append(indicator)
+    return result
+
+
 def render_video(lines, vocal_blocks, duration, instrumental_path, out_dir, ticker_text,
                   output_filename="karaoke_final.mp4"):
     from PIL import Image, ImageDraw
 
     lyric_font = load_font(Config.FONT_CANDIDATES_BOLD, Config.LYRIC_FONT_SIZE)
     ticker_font = load_font(Config.FONT_CANDIDATES_REGULAR, Config.TICKER_FONT_SIZE)
-    countdown_font = load_font(Config.FONT_CANDIDATES_BOLD, Config.COUNTDOWN_FONT_SIZE)
 
     backgrounds = build_backgrounds(Config.BACKGROUND_IMAGES)
 
@@ -1696,10 +2152,6 @@ def render_video(lines, vocal_blocks, duration, instrumental_path, out_dir, tick
     bar_x0 = PANEL_CX - PANEL_W // 2
     bar_x1 = PANEL_CX + PANEL_W // 2
 
-    badge_r = Config.COUNTDOWN_BADGE_SIZE // 2
-    badge_cy = bar_y0 - Config.COUNTDOWN_MARGIN_ABOVE_PANEL - badge_r
-    badge_cx = PANEL_CX
-
     # row vertical centers within the panel layer, for N_VIS visible rows
     # plus 1 extra (off the bottom) that slides into view during transitions
     top_margin = (PANEL_H - N_VIS * SLOT) / 2
@@ -1711,23 +2163,6 @@ def render_video(lines, vocal_blocks, duration, instrumental_path, out_dir, tick
     dummy = Image.new("RGB", (10, 10))
     ticker_bbox = ImageDraw.Draw(dummy).textbbox((0, 0), ticker_text, font=ticker_font)
     ticker_text_w = ticker_bbox[2] - ticker_bbox[0]
-
-    gaps = []
-    if vocal_blocks:
-        if vocal_blocks[0][0] > 0:
-            gaps.append((0.0, vocal_blocks[0][0]))
-        for i in range(len(vocal_blocks) - 1):
-            gaps.append((vocal_blocks[i][1], vocal_blocks[i + 1][0]))
-    else:
-        gaps.append((0.0, duration))
-
-    def countdown_number(t):
-        for g_start, g_end in gaps:
-            if g_end - g_start >= Config.COUNTDOWN_GAP_THRESHOLD:
-                lead_start = g_end - Config.COUNTDOWN_LEAD_SECONDS
-                if lead_start <= t < g_end:
-                    return max(1, int(np.ceil(g_end - t)))
-        return None
 
     def active_line_index(t):
         for i, l in enumerate(lines):
@@ -1765,13 +2200,16 @@ def render_video(lines, vocal_blocks, duration, instrumental_path, out_dir, tick
         return (nxt - 1) + _smoothstep(frac)
 
     def upcoming_active_colors_for_line(line):
-        """Returns (upcoming_color, active_color) for a line. Ad-lib/chorus
-        filler lines (Config.ADLIB_COLOR) take priority over everything else
-        -- they're never voice- or solo-colored, so they read as filler at a
-        glance regardless of ENABLE_VOICE_COLORING. Otherwise: for duets,
-        both states are colored by voice (Male=blue, Female=dark pink) so the
-        singer knows who's up before the line starts; for solo songs,
-        upcoming stays the neutral dim gray."""
+        """Returns (upcoming_color, active_color) for a REAL lyric line
+        (never called for the synthetic gap-indicator line -- that has
+        its own dedicated draw_gap_indicator_line(), see below). Ad-lib/
+        chorus filler lines (Config.ADLIB_COLOR) take priority over
+        everything else -- they're never voice- or solo-colored, so they
+        read as filler at a glance regardless of ENABLE_VOICE_COLORING.
+        Otherwise: for duets, both states are colored by voice (Male=
+        blue, Female=dark pink) so the singer knows who's up before the
+        line starts; for solo songs, upcoming stays the neutral dim
+        gray."""
         if line.get("is_adlib"):
             return Config.ADLIB_COLOR["UPCOMING"], Config.ADLIB_COLOR["ACTIVE"]
         if not Config.ENABLE_VOICE_COLORING:
@@ -1801,6 +2239,101 @@ def render_video(lines, vocal_blocks, duration, instrumental_path, out_dir, tick
             draw.text((x, y), word_txt, font=font, fill=color)
             wbbox = draw.textbbox((0, 0), word_txt, font=font)
             x += (wbbox[2] - wbbox[0])
+
+    def draw_gap_indicator_line(panel_image, y_center, line, t, font, x_center=None):
+        """Draws the synthetic gap-indicator line as a CONTINUOUSLY
+        scrolling color highlight -- confirmed against a standalone demo
+        clip the user reviewed and approved before this was ported in
+        (two earlier attempts were rejected: discrete per-word/per-
+        character color flips read as choppy steps rather than a smooth
+        scroll, and a semi-transparent overlay bar drawn on top of static
+        text ended up rendering fully opaque in practice and hid the
+        numbers underneath it).
+
+        Technique: render the line's full text TWICE, fully opaque, once
+        entirely in Config.GAP_LINE_UPCOMING_COLOR and once entirely in
+        Config.GAP_LINE_ACTIVE_COLOR, onto two same-size transparent
+        layers. Compute a sweep x-position for time t that moves
+        CONTINUOUSLY (interpolating smoothly within whichever word --
+        symbol or countdown digit -- is current, not jumping in one step
+        per word), build a hard left/right mask at that x position, and
+        Image.composite() the two text layers through it: active-colored
+        text shows through left of the sweep, upcoming-colored text
+        shows through right of it. Because the mask's split point can
+        land in the middle of a single glyph's pixels and moves a
+        fraction of a pixel every frame, this reads as one continuous
+        sweep rather than a stepped flip -- and because BOTH layers are
+        fully opaque text (never a translucent fill on top of anything),
+        nothing can look washed-out or obscure the text the way the
+        overlay-bar version did.
+
+        Deliberately a separate function from draw_line(), not a branch
+        inside it, so real lyric lines' rendering is completely
+        unaffected. Takes the panel Image directly (not an ImageDraw)
+        since it needs to alpha_composite two intermediate layers onto
+        it, unlike draw_line()'s single draw.text() calls.
+        """
+        if x_center is None:
+            x_center = PANEL_CX
+        words = line["words"]
+        txt = " ".join(w["text"] for w in words)
+        measure_draw = ImageDraw.Draw(panel_image, "RGBA")
+        bbox = measure_draw.textbbox((0, 0), txt, font=font)
+        total_w = bbox[2] - bbox[0]
+        x0 = x_center - total_w / 2
+        y = y_center - (bbox[3] - bbox[1]) / 2
+
+        # Measure each word's x position/width (same advance logic as
+        # draw_line()) -- these boundaries only drive the CONTINUOUS
+        # interpolation below, they're never used as discrete steps.
+        word_x, word_w = [], []
+        x = x0
+        for w in words:
+            word_txt = w["text"] + " "
+            wbbox = measure_draw.textbbox((0, 0), word_txt, font=font)
+            w_width = wbbox[2] - wbbox[0]
+            word_x.append(x)
+            word_w.append(w_width)
+            x += w_width
+
+        # Continuous sweep position -- interpolates smoothly within
+        # whichever word is current at time t.
+        sweep_x = x0
+        if t >= words[-1]["end"]:
+            sweep_x = word_x[-1] + word_w[-1]
+        elif t > words[0]["start"]:
+            for i, w in enumerate(words):
+                if w["start"] <= t <= w["end"]:
+                    local = (t - w["start"]) / max(w["end"] - w["start"], 1e-6)
+                    sweep_x = word_x[i] + word_w[i] * local
+                    break
+                if t < w["start"]:
+                    sweep_x = word_x[i]
+                    break
+
+        size = panel_image.size
+        upcoming_layer = Image.new("RGBA", size, (0, 0, 0, 0))
+        active_layer = Image.new("RGBA", size, (0, 0, 0, 0))
+        ImageDraw.Draw(upcoming_layer).text((x0, y), txt, font=font, fill=Config.GAP_LINE_UPCOMING_COLOR)
+        # Active layer drawn WORD-BY-WORD (not as one string like the
+        # upcoming layer) so the countdown digits ("4 3 2 1") get their
+        # own highlight color (Config.GAP_LINE_COUNTDOWN_ACTIVE_COLOR,
+        # bright yellow) distinct from the music-note symbols
+        # (Config.GAP_LINE_ACTIVE_COLOR, blue) -- per the user's request.
+        # The single continuous sweep mask below still reveals this layer
+        # at whatever x-position time t has reached, so the color simply
+        # changes over to yellow once the sweep crosses into the
+        # countdown words, with no change to the sweep mechanism itself.
+        active_draw = ImageDraw.Draw(active_layer)
+        for i, w in enumerate(words):
+            color = Config.GAP_LINE_COUNTDOWN_ACTIVE_COLOR if w.get("is_countdown") else Config.GAP_LINE_ACTIVE_COLOR
+            active_draw.text((word_x[i], y), w["text"] + " ", font=font, fill=color)
+
+        mask = Image.new("L", size, 0)
+        ImageDraw.Draw(mask).rectangle([0, 0, max(0, int(round(sweep_x))), size[1]], fill=255)
+
+        combined = Image.composite(active_layer, upcoming_layer, mask)
+        panel_image.alpha_composite(combined)
 
     def draw_centered(draw, y_center, text, font, color, x_center=None):
         if x_center is None:
@@ -1853,10 +2386,30 @@ def render_video(lines, vocal_blocks, duration, instrumental_path, out_dir, tick
             fill_x1 = bar_x0 + (bar_x1 - bar_x0) * frac
             draw.rectangle([bar_x0, bar_y0, fill_x1, bar_y1], fill=Config.PROGRESS_BAR_FILL_COLOR)
 
-        px0, px1 = PANEL_CX - PANEL_W // 2, PANEL_CX + PANEL_W // 2
-        py0, py1 = PANEL_CY - PANEL_H // 2, PANEL_CY + PANEL_H // 2
-        draw.rounded_rectangle([px0, py0, px1, py1], radius=24,
-                                fill=Config.PANEL_BG_COLOR, outline=Config.PANEL_OUTLINE_COLOR, width=2)
+        px0 = PANEL_CX - PANEL_W // 2
+        py0 = PANEL_CY - PANEL_H // 2
+        # Drawn on its OWN transparent layer and alpha-composited onto
+        # `frame`, rather than filled directly via ImageDraw on `frame`
+        # itself -- confirmed directly (filling a semi-transparent color
+        # over a solid test background left the raw fill color untouched,
+        # not a blend) that Pillow's ImageDraw, even in "RGBA" mode, does
+        # NOT alpha-blend a shape fill against an image's existing pixels;
+        # it overwrites them outright. Since `frame` is later flattened to
+        # RGB for the video (frame.convert("RGB") at the end of this
+        # function drops the alpha channel rather than applying it), that
+        # meant PANEL_BG_COLOR's alpha was never actually visible in the
+        # rendered video no matter what it was set to -- the panel always
+        # rendered fully opaque. This is the real root cause of the
+        # "opaque black box" the user reported; alpha_composite() is the
+        # same technique already used correctly for the lyric-panel
+        # content layer just below and for the gap-indicator's own
+        # two-color layers (see draw_gap_indicator_line()).
+        panel_bg_layer = Image.new("RGBA", (PANEL_W, PANEL_H), (0, 0, 0, 0))
+        ImageDraw.Draw(panel_bg_layer, "RGBA").rounded_rectangle(
+            [0, 0, PANEL_W, PANEL_H], radius=24,
+            fill=Config.PANEL_BG_COLOR, outline=Config.PANEL_OUTLINE_COLOR, width=2,
+        )
+        frame.alpha_composite(panel_bg_layer, (px0, py0))
 
         if lines:
             ci = scroll_center_index(t)
@@ -1865,24 +2418,29 @@ def render_video(lines, vocal_blocks, duration, instrumental_path, out_dir, tick
             panel_layer = Image.new("RGBA", (PANEL_W, PANEL_H), (0, 0, 0, 0))
             panel_draw = ImageDraw.Draw(panel_layer, "RGBA")
             # N_VIS visible rows + 1 extra row sliding in from the bottom
-            # during a transition, so no blank row ever appears mid-scroll
+            # during a transition, so no blank row ever appears mid-scroll.
+            # A long gap between two real lines (or before the first one)
+            # is represented by a synthetic gap-indicator line already
+            # spliced into `lines` itself (see insert_gap_indicator_lines()
+            # / Config.SHOW_GAP_INDICATOR_LINE) -- it scrolls in and out
+            # at this same row position using the same transition math as
+            # everything else (no separate overlay or badge to keep in
+            # sync), dispatched below to draw_gap_indicator_line() for its
+            # own continuous-scrolling-highlight visual style (takes the
+            # panel Image itself, not panel_draw, since it composites
+            # layers rather than issuing single draw.text() calls).
             for i in range(N_VIS + 1):
                 li = base + i
                 if 0 <= li < len(lines):
                     y = row_center(i) - frac * SLOT
-                    draw_line(panel_draw, y, lines[li], t, lyric_font, x_center=PANEL_W // 2)
+                    if lines[li].get("is_gap_indicator"):
+                        draw_gap_indicator_line(panel_layer, y, lines[li], t, lyric_font, x_center=PANEL_W // 2)
+                    else:
+                        draw_line(panel_draw, y, lines[li], t, lyric_font, x_center=PANEL_W // 2)
             frame.alpha_composite(panel_layer, (px0, py0))
             draw = ImageDraw.Draw(frame, "RGBA")
 
         draw_legend(draw)
-
-        cd = countdown_number(t)
-        if cd is not None:
-            draw.ellipse(
-                [badge_cx - badge_r, badge_cy - badge_r, badge_cx + badge_r, badge_cy + badge_r],
-                fill=Config.COUNTDOWN_BADGE_BG_COLOR, outline=Config.COUNTDOWN_BADGE_OUTLINE_COLOR, width=3,
-            )
-            draw_centered(draw, badge_cy, str(cd), countdown_font, Config.COUNTDOWN_COLOR)
 
         if Config.SHOW_TICKER:
             draw.rectangle([0, TICKER_Y0, Config.OUT_W, TICKER_Y1], fill=(5, 5, 8, 175))
@@ -2157,7 +2715,7 @@ def main():
             vocal_blocks = [(l["start"], l["end"]) for l in lines]
         except Exception as e:
             print(f"  Forced alignment failed ({e}); falling back to Whisper-based timing.")
-            whisper_result = run_whisper(vocals_path, "cpu")
+            whisper_result = run_whisper(vocals_path, "cpu", temperature=Config.WHISPER_TEMPERATURE)
             vocal_blocks = segments_as_blocks(whisper_result)
             if vocal_blocks:
                 allocation_blocks = merge_blocks_to_target_count(vocal_blocks, len(lyric_lines_text))
@@ -2167,9 +2725,10 @@ def main():
                 lines = allocate_lines_to_blocks(lyric_lines_text, [(0.0, duration)])
     else:
         print("  No lyrics file -- using Whisper's transcribed text directly.")
-        whisper_result = run_whisper(vocals_path, "cpu")
+        whisper_result = run_whisper(vocals_path, "cpu", temperature=Config.WHISPER_TEMPERATURE)
         vocal_blocks = segments_as_blocks(whisper_result)
         lines = build_lines_from_whisper_text(whisper_result)
+        lines = _drop_hallucinated_repeats(lines)
 
     print("  Checking for lines too wide to fit the display panel...")
     lines = split_long_lines(lines)
@@ -2223,7 +2782,14 @@ def main():
     thumb_filename = f"{song_name_for_files} Thumbnail.png"
 
     print("\n[5/6] Rendering video...")
-    final_out = render_video(lines, vocal_blocks, duration, instrumental_path, out_dir, ticker_text,
+    # insert_gap_indicator_lines() is a RENDERING-ONLY decoration -- built
+    # from the final, fully-processed `lines` (after split_long_lines(),
+    # word-duration capping, voice classification/overrides, and after
+    # line_timing_preview.txt above was already written from the real,
+    # unmodified list) -- so it never affects the preview file or anything
+    # that treats `lines` as the real transcript/alignment.
+    render_lines = insert_gap_indicator_lines(lines)
+    final_out = render_video(render_lines, vocal_blocks, duration, instrumental_path, out_dir, ticker_text,
                               output_filename=video_filename)
 
     print("\n[6/6] Generating thumbnail...")
